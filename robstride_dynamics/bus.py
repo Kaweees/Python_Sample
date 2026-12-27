@@ -6,8 +6,10 @@ This file contains the definitions of the RobstrideBus class, which wraps around
 """
 
 
+from collections import deque
 from dataclasses import dataclass
 from functools import cached_property
+import math
 import struct
 import time
 from typing import TypeAlias
@@ -63,6 +65,10 @@ class RobstrideBus:
         # host ID needs to be greater than actuator ID to achieve optimal performance
         # here we simply set it to the maximum possible value
         self.host_id = 0xFF
+        self._known_uuids: dict[str, bytes] = {}
+        # Single-reader bus. Preserve interleaved replies only until their
+        # transaction expires or a new command targets the same motor.
+        self._pending = deque(maxlen=64)
 
     def __len__(self):
         return len(self.motors)
@@ -83,7 +89,7 @@ class RobstrideBus:
     def models(self) -> list[str]:
         return [m.model for m in self.motors.values()]
 
-    @cached_property
+    @property
     def ids(self) -> list[int]:
         return [m.id for m in self.motors.values()]
 
@@ -101,6 +107,8 @@ class RobstrideBus:
                 f"Do not call `{self.__class__.__name__}.connect()` twice."
             )
 
+        self._known_uuids.clear()
+        self._pending.clear()
         self.channel_handler = can.interface.Bus(
             interface="socketcan",
             channel=self.channel,
@@ -117,14 +125,23 @@ class RobstrideBus:
                 f"Try running `{self.__class__.__name__}.connect()` first."
             )
 
-        if disable_torque:
-            for motor in self.motors:
-                self.disable(motor)
-            print("Torque disabled for all motors.")
-
-        self.channel_handler.shutdown()
-        self.channel_handler = None
-        print(f"{self.__class__.__name__} disconnected.")
+        errors = []
+        try:
+            if disable_torque:
+                for motor, device in self.motors.items():
+                    try:
+                        self.disable(motor)
+                    except Exception as exc:
+                        errors.append(f"{motor} (ID {device.id}) stop unconfirmed: {exc}")
+        finally:
+            try:
+                self.channel_handler.shutdown()
+            except Exception as exc:
+                errors.append(f"transport shutdown failed: {exc}")
+            finally:
+                self.channel_handler = None
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
     @classmethod
     def scan_channel(cls, channel: str, start_id: int = 1, end_id: int = 255) -> dict[int, list[int]]:
@@ -152,9 +169,14 @@ class RobstrideBus:
         device_id = self.motors[motor].id
         param_id, param_dtype, param_name = parameter_type
 
+        # The RS01 and RS06 CAN 2.0 tables put ElecOffset at 0x302C.
+        # Use a custom (index, dtype, name) for other firmware layouts.
+        if parameter_type == ParameterType.MEASURED_TORQUE and self.motors[motor].model in ("rs-01", "rs-06"):
+            param_id = 0x302D
+
         data = struct.pack("<HHL", param_id, 0x00, 0x00)
         self.transmit(CommunicationType.READ_PARAMETER, self.host_id, device_id, data)
-        response = self.receive_read_frame()
+        response = self.receive_read_frame(device_id, param_id)
 
         match param_dtype:
             case np.uint8:
@@ -162,7 +184,7 @@ class RobstrideBus:
             case np.int8:
                 value, _, _ = struct.unpack("<bBH", response)
             case np.uint16:
-                value, _ = struct.unpack("<hH", response)
+                value, _ = struct.unpack("<HH", response)
             case np.int16:
                 value, _ = struct.unpack("<hH", response)
             case np.uint32:
@@ -239,70 +261,95 @@ class RobstrideBus:
             data=data,
         )
 
+        self._pending = deque(
+            (item for item in self._pending if (item[1][1] & 0xFF) != device_id),
+            maxlen=self._pending.maxlen,
+        )
         self.channel_handler.send(frame)
 
     def receive(self, timeout: float | None = None) -> tuple[int, int, int, bytes] | None:
-        """
-        Receive a response from the motor.
+        """Read a classic extended data frame. A timeout of zero polls once."""
+        return self._receive_matching(lambda *_: True, timeout)
 
-        The CAN Extended ID field is separated into three parts:
-        - Communication type (bit 28~24)
-        - Extra data (bit 23~8)
-        - Device ID (bit 7~0)
+    def _receive_matching(self, matches, timeout: float | None = None, *, active_id=None):
+        # A noisy bus must not restart the timeout on every unrelated frame.
+        timeout = 0.1 if timeout is None else timeout
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("Expected a finite nonnegative timeout")
+        now = time.monotonic()
+        deadline = now + timeout
+        for item in list(self._pending):
+            arrival, response = item
+            if now - arrival > 0.1:
+                self._pending.remove(item)
+            elif matches(*response):
+                self._pending.remove(item)
+                return response
 
-        CAN ID fields are Little Endian, and the data field is Big Endian.
-
-        Returns:
-            tuple: (communication_type, extra_data, device_id, data)
-        """
-
-        start_time = time.time()
-
-        while timeout is None or time.time() - start_time < timeout:
-            frame = self.channel_handler.recv(timeout=timeout)
-
-            if not frame:
-                print("WARNING: Received no response from the motor")
+        first = True
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and not (first and timeout == 0):
                 return None
-
-            if not frame.is_extended_id:
-                # communication type 0 (device ID) will be recognized as a non-extended ID frame
-                # this is common while the motor drops off and reconnects, it will send this frame
-                # on the bus
+            first = False
+            frame = self.channel_handler.recv(timeout=max(0.0, remaining))
+            if frame is None:
+                return None
+            if (not frame.is_extended_id or getattr(frame, "is_remote_frame", False)
+                    or getattr(frame, "is_error_frame", False) or getattr(frame, "is_fd", False)
+                    or len(frame.data) != 8 or getattr(frame, "dlc", 8) != 8):
                 continue
+            identifier = int(frame.arbitration_id)
+            response = (
+                (identifier >> 24) & 0x1F, (identifier >> 8) & 0xFFFF,
+                identifier & 0xFF, bytes(frame.data),
+            )
+            if matches(*response):
+                return response
+            kind, extra, dest, _ = response
+            if (dest == self.host_id and kind in (CommunicationType.OPERATION_STATUS,
+                                                  CommunicationType.FAULT_REPORT)
+                    and (extra & 0xFF) != active_id and (extra & 0xFF) in self.ids):
+                self._pending.append((time.monotonic(), response))
 
-            break
-
-        communication_type = (frame.arbitration_id >> 24) & 0x1F
-        extra_data = (frame.arbitration_id >> 8) & 0xFFFF
-        host_id = frame.arbitration_id & 0xFF
-
-        return communication_type, extra_data, host_id, frame.data
-
-    def receive_status_frame(self, motor: str) -> tuple[float, float, float, float]:
+    def receive_status_frame(self, motor: str, *, expected_state: int | None = None) -> tuple[float, float, float, float]:
         """
         Receives the response frame and update the status of the motor.
 
         Returns:
             tuple: (position, velocity, torque, temperature)
         """
-        received_frame = self.receive(timeout=0.1)
-        if not received_frame:
+        device = self.motors[motor]
+
+        def is_reply(kind, extra, host, data):
+            if host != self.host_id or (extra & 0xFF) != device.id:
+                return False
+            if kind == CommunicationType.FAULT_REPORT:
+                return True
+            return kind == CommunicationType.OPERATION_STATUS and (
+                expected_state is None or (extra & 0x3F00) or (extra >> 14) == expected_state
+            )
+
+        received_frame = self._receive_matching(is_reply, timeout=0.1, active_id=device.id)
+        if received_frame is None:
+            if expected_state is not None:
+                raise RuntimeError(f"Motor {motor} did not confirm state {expected_state}")
             raise RuntimeError(f"No response from the motor {motor}")
-        communication_type, extra_data, host_id, data = received_frame
+        communication_type, extra_data, _, data = received_frame
+        if (expected_state is not None and communication_type == CommunicationType.OPERATION_STATUS
+                and extra_data & 0x3F00):
+            raise RuntimeError(f"Motor {motor} reported faults 0x{(extra_data >> 8) & 0x3F:02X}")
 
         model = self.motors[motor].model
         # unpack the extra data field
         # since we already pre-unpacked the extra data field out, the shifting
         # will be 8 less than the number specified in the datasheet
-        # status_mode = (extra_data >> 14) & 0x03
         status_uncalibrated = (extra_data >> 13) & 0x01
         status_stall = (extra_data >> 12) & 0x01
         status_magnetic_encoder_fault = (extra_data >> 11) & 0x01
         status_overtemperature = (extra_data >> 10) & 0x01
         status_overcurrent = (extra_data >> 9) & 0x01
         status_undervoltage = (extra_data >> 8) & 0x01
-        device_id = (extra_data >> 0) & 0xFF
 
         if status_uncalibrated:
             print(f"WARNING: {motor} is uncalibrated")
@@ -316,17 +363,11 @@ class RobstrideBus:
             print(f"WARNING: {motor} is overcurrent")
         if status_undervoltage:
             print(f"WARNING: {motor} is undervoltage")
-        if device_id != self.motors[motor].id:
-            print(f"WARNING: Invalid device ID, got {device_id}, expected {self.motors[motor].id}")
-
-        assert (
-            (communication_type in [CommunicationType.OPERATION_STATUS, CommunicationType.FAULT_REPORT])
-        ), f"Invalid communication type, got {communication_type}"
 
         if communication_type == CommunicationType.FAULT_REPORT:
             fault_value, warning_value = struct.unpack("<LL", data)
             warning_motor_overtemperature = (warning_value >> 0) & 0x01
-            fault_stall_current = (warning_value >> 14) & 0x01
+            fault_stall_current = (fault_value >> 14) & 0x01
             fault_encoder_uncalibrated = (fault_value >> 7) & 0x01
             fault_overvoltage = (fault_value >> 3) & 0x01
             fault_undervoltage = (fault_value >> 2) & 0x01
@@ -347,29 +388,40 @@ class RobstrideBus:
                 print(f"FAULT: {motor} stalled")
             if warning_motor_overtemperature:
                 print(f"WARNING: {motor} overtemperature")
-            raise RuntimeError(f"Received fault frame from {motor}: {data}")
+            raise RuntimeError(
+                f"Received fault frame from {motor}: "
+                f"fault=0x{fault_value:08X}, warning=0x{warning_value:08X}"
+            )
 
         # unpack the data
         position_u16, velocity_u16, torque_i16, temperature_u16 = struct.unpack(">HHHH", data)
 
         # normalize the data
-        position = (float(position_u16) / 0x7FFF - 1.) * MODEL_MIT_POSITION_TABLE[model]
-        velocity = (float(velocity_u16) / 0x7FFF - 1.) * MODEL_MIT_VELOCITY_TABLE[model]
-        torque = (float(torque_i16) / 0x7FFF - 1.) * MODEL_MIT_TORQUE_TABLE[model]
+        position = (float(position_u16) / (0xFFFF / 2) - 1.) * MODEL_MIT_POSITION_TABLE[model]
+        velocity = (float(velocity_u16) / (0xFFFF / 2) - 1.) * MODEL_MIT_VELOCITY_TABLE[model]
+        torque = (float(torque_i16) / (0xFFFF / 2) - 1.) * MODEL_MIT_TORQUE_TABLE[model]
         temperature = float(temperature_u16) * 0.1
         return position, velocity, torque, temperature
 
-    def receive_read_frame(self) -> bytes:
-        """
-        Receive a parameter read response from the motor.
-        """
-        communication_type, extra_data, host_id, data = self.receive()
+    def receive_read_frame(self, device_id: int | None = None, param_id: int | None = None) -> bytes:
+        """Return the value bytes of a successful matching Type 17 reply."""
+        def is_reply(kind, extra, host, data):
+            if host != self.host_id or (device_id is not None and (extra & 0xFF) != device_id):
+                return False
+            if kind == CommunicationType.FAULT_REPORT:
+                return device_id is not None
+            return kind == CommunicationType.READ_PARAMETER and (
+                param_id is None or int.from_bytes(data[:2], "little") == param_id
+            )
 
-        # unpack the extended ID
-        assert communication_type == CommunicationType.READ_PARAMETER, (
-            f"Invalid communication type, got {communication_type}"
-        )
-
+        response = self._receive_matching(is_reply)
+        if response is None:
+            raise TimeoutError(f"No matching read reply for motor {device_id}, register {param_id}")
+        kind, extra, _, data = response
+        if kind == CommunicationType.FAULT_REPORT:
+            raise RuntimeError(f"Fault during read from motor {device_id}: {data.hex()}")
+        if extra >> 8:
+            raise RuntimeError(f"Parameter read failed with status {extra >> 8}")
         return data[4:]
 
     def ping_by_id(self, device_id: int, timeout: float | None = None):
@@ -377,12 +429,14 @@ class RobstrideBus:
         Ping the motor by ID.
         """
         self.transmit(CommunicationType.GET_DEVICE_ID, self.host_id, device_id)
-        response = self.receive(timeout)
-        if not response:
+        response = self._receive_matching(
+            lambda kind, extra, dest, data: (
+                kind == CommunicationType.GET_DEVICE_ID and extra == device_id and dest == 0xFE
+            ), timeout,
+        )
+        if response is None:
             return None
-        communication_type, device_id, check, uuid = response
-        print(f"ID: {device_id}, UUID: {uuid}")
-        return device_id, uuid
+        return device_id, response[3]
 
     def read_id(self, motor: str, timeout: float | None = None):
         """
@@ -390,6 +444,8 @@ class RobstrideBus:
         """
         device_id = self.motors[motor].id
         response = self.ping_by_id(device_id, timeout)
+        if response is not None and response[0] == device_id:
+            self._known_uuids[motor] = bytes(response[1])
         return response
 
     def enable(self, motor: str):
@@ -398,7 +454,7 @@ class RobstrideBus:
         """
         device_id = self.motors[motor].id
         self.transmit(CommunicationType.ENABLE, self.host_id, device_id)
-        self.receive_status_frame(motor)
+        self.receive_status_frame(motor, expected_state=2)
 
     def disable(self, motor: str):
         """
@@ -406,26 +462,31 @@ class RobstrideBus:
         """
         device_id = self.motors[motor].id
         self.transmit(CommunicationType.DISABLE, self.host_id, device_id)
-        self.receive_status_frame(motor)
+        self.receive_status_frame(motor, expected_state=0)
 
     def write_id(self, motor: str, new_id: int):
         """
         Write the ID of the motor.
         """
         device_id = self.motors[motor].id
-        # Type-7 ID change uses the 16-bit extra field as:
-        # high byte = new actuator ID, low byte = host ID.
+        if not 1 <= new_id <= 0xFF or new_id in self.ids:
+            raise ValueError(f"Invalid or already configured motor ID: {new_id}")
         extra_data = (new_id << 8) | self.host_id
         self.transmit(CommunicationType.SET_DEVICE_ID, extra_data, device_id)
-        response = self.receive()
-        if not response:
+        response = self._receive_matching(
+            lambda kind, extra, dest, data: (
+                kind == CommunicationType.GET_DEVICE_ID and extra == new_id and dest == 0xFE
+            )
+        )
+        if response is None:
             return None
-        communication_type, extra_data, host_id, uuid = response
-        new_device_id = (extra_data >> 8) & 0xFF
-        print(f"new ID: {new_device_id}, UUID: {uuid}")
-
-        self.motors[motor].id = new_id
-        return new_device_id, uuid
+        _, confirmed_id, _, uuid = response
+        known_uuid = self._known_uuids.get(motor)
+        if known_uuid is not None and uuid != known_uuid:
+            raise RuntimeError("ID change acknowledgement came from a different motor")
+        self._known_uuids[motor] = uuid
+        self.motors[motor].id = confirmed_id
+        return confirmed_id, uuid
 
     def write_operation_frame(
         self,
@@ -457,18 +518,16 @@ class RobstrideBus:
             velocity = velocity * calibration["direction"]
             torque = torque * calibration["direction"]
 
-        position = np.clip(position, -MODEL_MIT_POSITION_TABLE[model], MODEL_MIT_POSITION_TABLE[model])
-        position_u16 = int(((position / MODEL_MIT_POSITION_TABLE[model]) + 1.) * 0x7FFF)
-        position_u16 = np.clip(position_u16, 0x0, 0xFFFF)
-        velocity = np.clip(velocity, -MODEL_MIT_VELOCITY_TABLE[model], MODEL_MIT_VELOCITY_TABLE[model])
-        velocity_u16 = int(((velocity / MODEL_MIT_VELOCITY_TABLE[model]) + 1.) * 0x7FFF)
-        velocity_u16 = np.clip(velocity_u16, 0x0, 0xFFFF)
-        kp = np.clip(kp, 0., MODEL_MIT_KP_TABLE[model])
+        position = np.clip(float(position), -MODEL_MIT_POSITION_TABLE[model], MODEL_MIT_POSITION_TABLE[model])
+        position_u16 = int(((position / MODEL_MIT_POSITION_TABLE[model]) + 1.) * (0xFFFF / 2))
+        velocity = np.clip(float(velocity), -MODEL_MIT_VELOCITY_TABLE[model], MODEL_MIT_VELOCITY_TABLE[model])
+        velocity_u16 = int(((velocity / MODEL_MIT_VELOCITY_TABLE[model]) + 1.) * (0xFFFF / 2))
+        kp = np.clip(float(kp), 0., MODEL_MIT_KP_TABLE[model])
         kp_u16 = int((kp / MODEL_MIT_KP_TABLE[model]) * 0xFFFF)
-        kd = np.clip(kd, 0., MODEL_MIT_KD_TABLE[model])
+        kd = np.clip(float(kd), 0., MODEL_MIT_KD_TABLE[model])
         kd_u16 = int((kd / MODEL_MIT_KD_TABLE[model]) * 0xFFFF)
-        torque_u16 = int((torque / MODEL_MIT_TORQUE_TABLE[model] + 1.) * 0x7FFF)
-        torque_u16 = np.clip(torque_u16, 0x0, 0xFFFF)
+        torque = np.clip(float(torque), -MODEL_MIT_TORQUE_TABLE[model], MODEL_MIT_TORQUE_TABLE[model])
+        torque_u16 = int((torque / MODEL_MIT_TORQUE_TABLE[model] + 1.) * (0xFFFF / 2))
 
         data = struct.pack(">HHHH", position_u16, velocity_u16, kp_u16, kd_u16)
 
